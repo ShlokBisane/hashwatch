@@ -23,14 +23,51 @@ Checking C:\path\to\website against baseline from 2026-12-20T11:23:40+0530
 3 change(s): 1 added, 1 modified, 1 deleted, 0 permission
 ```
 
+## Commands
+
+| Command | What it does |
+|---|---|
+| `init FOLDER` | Hash the folder and save a baseline |
+| `check FOLDER` | Compare the folder with the baseline once |
+| `watch FOLDER` | Re-check every N seconds and alert when something changes |
+| `accept FOLDER` | After a change you approve, update the baseline to trust the current state |
+
 ## Options
 
 | Option | Command | What it does |
 |---|---|---|
-| `-b FILE` | both | Baseline file path (default `hashwatch-baseline.json`) |
+| `-b FILE` | all | Baseline file path (default `hashwatch-baseline.json`) |
 | `-x PATTERN` | `init` | Skip files matching a glob, e.g. `-x "*.log"` (repeatable; saved into the baseline) |
 | `--json` | `check` | Machine-readable output for scripts and SIEM ingestion |
 | `--no-color` | `check` | Plain output |
+| `--log FILE` | `check`, `watch` | Append each detected change set as one JSON line (only when something changed) |
+| `-i SECONDS` | `watch` | Check interval (default 30) |
+| `--webhook URL` | `watch` | POST a JSON alert to an `http(s)` URL (works with Slack/Discord-style incoming webhooks) |
+
+## Watch mode
+
+```powershell
+python hashwatch.py watch C:\path\to\website -i 10 --log alerts.jsonl --webhook https://example.com/hook
+```
+
+It alerts **once** per new set of changes, not on every loop. It prints `back to baseline` if the folder returns to the saved state. Stop it with Ctrl+C.
+
+The webhook body looks like:
+
+```json
+{"text": "hashwatch: 1 change(s) in C:\\path\\to\\website",
+ "changes": {"added": ["shell.php"], "deleted": [], "modified": [], "permissions": []}}
+```
+
+## Approving a change
+
+When a change is expected (you deployed a new version), run `accept` so it stops being reported:
+
+```powershell
+python hashwatch.py accept C:\path\to\website
+```
+
+It prints what it is trusting, then rewrites the baseline. If the baseline is signed, set `HASHWATCH_KEY` first; `accept` refuses to run on a baseline it can't verify, so an attacker can't use it to launder their changes.
 
 **Exit codes** (`check`): `0` no changes · `1` changes found · `2` error. This makes it easy to use in a scheduled task or CI job.
 
@@ -57,10 +94,10 @@ The baseline is then sealed with an HMAC-SHA256. If anyone edits it, `check` ref
 python -m unittest -v test_hashwatch
 ```
 
-The 6 tests cover a clean check, detecting added, modified and deleted files, exclude patterns, catching a forged baseline, a signed baseline with no key, and a missing baseline.
+The 13 tests cover clean and changed checks, exclude patterns, forged and unsigned-key baselines, `accept` (including signed baselines), the JSON-lines log, and `watch` with a real local webhook receiver.
 
 ## Ideas to extend it
 
-- A `watch` mode that re-checks every N seconds and sends an alert to a webhook.
-- Log to the Windows Event Log or syslog.
-- An `accept` command that updates the baseline after an approved change.
+- Send events to the Windows Event Log or syslog (the JSON-lines `--log` file is the stepping stone).
+- Watch for changes live with filesystem events instead of polling.
+- Compare file ownership as well as permissions.

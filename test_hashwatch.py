@@ -1,8 +1,10 @@
 import contextlib
+import http.server
 import io
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -82,6 +84,87 @@ class HashwatchTests(unittest.TestCase):
         code, _, err = run("check", str(self.root), "-b", self.base)
         self.assertEqual(code, 2)
         self.assertIn("run `init` first", err)
+
+
+    def test_accept_updates_baseline(self):
+        run("init", str(self.root), "-b", self.base)
+        (self.root / "new.txt").write_text("approved change")
+        self.assertEqual(run("check", str(self.root), "-b", self.base)[0], 1)
+        code, out, _ = run("accept", str(self.root), "-b", self.base)
+        self.assertEqual(code, 0)
+        self.assertIn("new.txt", out)
+        self.assertEqual(run("check", str(self.root), "-b", self.base)[0], 0)
+
+    def test_accept_with_no_changes(self):
+        run("init", str(self.root), "-b", self.base)
+        code, out, _ = run("accept", str(self.root), "-b", self.base)
+        self.assertEqual(code, 0)
+        self.assertIn("Nothing to accept", out)
+
+    def test_accept_keeps_baseline_signed_and_excludes(self):
+        os.environ["HASHWATCH_KEY"] = "s3cret"
+        run("init", str(self.root), "-b", self.base, "-x", "*.log")
+        (self.root / "new.txt").write_text("x")
+        run("accept", str(self.root), "-b", self.base)
+        data = json.loads(Path(self.base).read_text())
+        self.assertTrue(data["hmac"])
+        self.assertIn("*.log", data["excludes"])
+        self.assertEqual(run("check", str(self.root), "-b", self.base)[0], 0)
+
+    def test_accept_refuses_unverifiable_baseline(self):
+        os.environ["HASHWATCH_KEY"] = "s3cret"
+        run("init", str(self.root), "-b", self.base)
+        del os.environ["HASHWATCH_KEY"]
+        self.assertEqual(run("accept", str(self.root), "-b", self.base)[0], 2)
+
+    def test_check_writes_jsonl_log_only_on_changes(self):
+        log = str(Path(self.tmp.name) / "events.jsonl")
+        run("init", str(self.root), "-b", self.base)
+        run("check", str(self.root), "-b", self.base, "--log", log)
+        self.assertFalse(Path(log).exists())
+        (self.root / "evil.sh").write_text("#!/bin/sh")
+        run("check", str(self.root), "-b", self.base, "--log", log)
+        lines = Path(log).read_text().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0])["changes"]["added"], ["evil.sh"])
+
+    def test_watch_alerts_once_and_posts_webhook(self):
+        received = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers["Content-Length"])
+                received.append(json.loads(self.rfile.read(n)))
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            run("init", str(self.root), "-b", self.base)
+            (self.root / "shell.php").write_text("<?php ?>")
+            log = str(Path(self.tmp.name) / "events.jsonl")
+            url = f"http://127.0.0.1:{srv.server_port}/hook"
+            code, out, _ = run("watch", str(self.root), "-b", self.base, "-i", "0.05",
+                               "--count", "3", "--webhook", url, "--log", log)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(code, 0)
+        self.assertEqual(out.count("CHANGES DETECTED"), 1)  # not repeated each loop
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0]["changes"]["added"], ["shell.php"])
+        self.assertEqual(len(Path(log).read_text().splitlines()), 1)
+
+    def test_watch_rejects_non_http_webhook(self):
+        run("init", str(self.root), "-b", self.base)
+        code, _, err = run("watch", str(self.root), "-b", self.base,
+                           "--webhook", "file:///etc/passwd", "--count", "1")
+        self.assertEqual(code, 2)
+        self.assertIn("http", err)
 
 
 if __name__ == "__main__":
