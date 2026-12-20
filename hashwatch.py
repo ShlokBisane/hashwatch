@@ -23,6 +23,7 @@ import hashlib
 import hmac
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -165,6 +166,41 @@ def log_event(path: str | None, root: Path, diff: dict) -> None:
         f.write(json.dumps(rec) + "\n")
 
 
+def summarize(root: Path, diff: dict, limit: int = 10) -> str:
+    n = sum(len(v) for v in diff.values())
+    parts = []
+    for label, items in (("added", diff["added"]),
+                         ("modified", [m["path"] for m in diff["modified"]]),
+                         ("deleted", diff["deleted"]),
+                         ("mode", [p["path"] for p in diff["permissions"]])):
+        if items:
+            more = f" (+{len(items) - limit} more)" if len(items) > limit else ""
+            parts.append(f"{label}: {', '.join(items[:limit])}{more}")
+    return f"hashwatch: {n} change(s) in {root}. " + "; ".join(parts)
+
+
+def send_system_log(root: Path, diff: dict) -> None:
+    """Warning entry in the Windows Event Log (Application) or the Unix syslog."""
+    msg = summarize(root, diff)
+    try:
+        if sys.platform == "win32":
+            # Arguments are passed as a list (no shell). The first run may need
+            # an elevated prompt, because Windows has to register the source.
+            r = subprocess.run(["eventcreate", "/L", "APPLICATION", "/T", "WARNING",
+                                "/SO", "hashwatch", "/ID", "100", "/D", msg[:2000]],
+                               capture_output=True, text=True, timeout=15)
+            if r.returncode != 0:
+                detail = (r.stdout + r.stderr).strip().splitlines()
+                raise OSError(detail[-1] if detail else f"eventcreate exit {r.returncode}")
+        else:
+            import syslog
+            syslog.openlog("hashwatch")
+            syslog.syslog(syslog.LOG_WARNING, msg)
+            syslog.closelog()
+    except (OSError, subprocess.SubprocessError, ImportError) as e:
+        print(f"warning: system log failed: {e}", file=sys.stderr)
+
+
 def send_webhook(url: str, root: Path, diff: dict) -> None:
     n = sum(len(v) for v in diff.values())
     body = json.dumps({"text": f"hashwatch: {n} change(s) in {root}", "changes": diff}).encode()
@@ -236,6 +272,8 @@ def cmd_watch(args) -> int:
                 print(f"[{stamp}] CHANGES DETECTED", flush=True)
                 print_report(diff, color)
                 log_event(args.log, root, diff)
+                if args.syslog:
+                    send_system_log(root, diff)
                 if args.webhook:
                     send_webhook(args.webhook, root, diff)
             elif sig is None and last_sig is not None:
@@ -283,6 +321,8 @@ def cmd_check(args) -> int:
     diff = compare(base["files"], files)
     if has_changes(diff):
         log_event(args.log, root, diff)
+        if args.syslog:
+            send_system_log(root, diff)
 
     if args.json:
         print(json.dumps({"baseline_created": base.get("created"), "changes": diff,
@@ -315,6 +355,8 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--json", action="store_true", help="machine-readable output")
     c.add_argument("--no-color", action="store_true")
     c.add_argument("--log", metavar="FILE", help="append detected changes to a JSON-lines file")
+    c.add_argument("--syslog", action="store_true",
+                   help="also write a warning to the Windows Event Log / Unix syslog")
     c.set_defaults(func=cmd_check)
 
     a = sub.add_parser("accept", help="trust the folder's current state (update the baseline)")
@@ -328,6 +370,8 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("-i", "--interval", type=float, default=30, metavar="SECONDS")
     w.add_argument("--webhook", metavar="URL", help="POST a JSON alert to this http(s) URL")
     w.add_argument("--log", metavar="FILE", help="append detected changes to a JSON-lines file")
+    w.add_argument("--syslog", action="store_true",
+                   help="also write a warning to the Windows Event Log / Unix syslog")
     w.add_argument("--count", type=int, default=0, help=argparse.SUPPRESS)  # for tests
     w.set_defaults(func=cmd_watch)
     return p

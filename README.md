@@ -41,6 +41,7 @@ Checking C:\path\to\website against baseline from 2026-12-20T11:23:40+0530
 | `--json` | `check` | Machine-readable output for scripts and SIEM ingestion |
 | `--no-color` | `check` | Plain output |
 | `--log FILE` | `check`, `watch` | Append each detected change set as one JSON line (only when something changed) |
+| `--syslog` | `check`, `watch` | Also write a warning to the **Windows Event Log** (Application, source `hashwatch`, ID 100) or the **Unix syslog** |
 | `-i SECONDS` | `watch` | Check interval (default 30) |
 | `--webhook URL` | `watch` | POST a JSON alert to an `http(s)` URL (works with Slack/Discord-style incoming webhooks) |
 
@@ -58,6 +59,12 @@ The webhook body looks like:
 {"text": "hashwatch: 1 change(s) in C:\\path\\to\\website",
  "changes": {"added": ["shell.php"], "deleted": [], "modified": [], "permissions": []}}
 ```
+
+## System log (`--syslog`)
+
+On Windows this runs the built-in `eventcreate` tool, and Windows must register the `hashwatch` source the first time. **Run one `--syslog` check from an Administrator PowerShell once**; after that, normal runs can write to it. Without that, hashwatch prints `warning: system log failed: ... Access is denied` and carries on, so a logging problem never hides the check result. On Linux and macOS it uses the standard `syslog` module. You'll find the entries in Event Viewer → Windows Logs → Application, or in `/var/log/syslog` and `journalctl -t hashwatch`.
+
+The entry lists up to 10 paths per kind of change, for example: `hashwatch: 2 change(s) in C:\site. added: shell.php; modified: index.html`.
 
 ## Approving a change
 
@@ -94,10 +101,9 @@ The baseline is then sealed with an HMAC-SHA256. If anyone edits it, `check` ref
 python -m unittest -v test_hashwatch
 ```
 
-The 13 tests cover clean and changed checks, exclude patterns, forged and unsigned-key baselines, `accept` (including signed baselines), the JSON-lines log, and `watch` with a real local webhook receiver.
+The 17 tests cover clean and changed checks, exclude patterns, forged and unsigned-key baselines, `accept` (including signed baselines), the JSON-lines log, `watch` with a real local webhook receiver, and `--syslog`. The `--syslog` tests mock the system call, so the tests never write to your real Event Log.
 
 ## Ideas to extend it
 
-- Send events to the Windows Event Log or syslog (the JSON-lines `--log` file is the stepping stone).
 - Watch for changes live with filesystem events instead of polling.
 - Compare file ownership as well as permissions.

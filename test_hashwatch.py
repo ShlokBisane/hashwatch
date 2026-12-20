@@ -3,10 +3,12 @@ import http.server
 import io
 import json
 import os
+import subprocess
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import hashwatch
 
@@ -158,6 +160,47 @@ class HashwatchTests(unittest.TestCase):
         self.assertEqual(len(received), 1)
         self.assertEqual(received[0]["changes"]["added"], ["shell.php"])
         self.assertEqual(len(Path(log).read_text().splitlines()), 1)
+
+    def test_summarize_lists_changes_and_caps_long_lists(self):
+        diff = {"added": [f"f{i}" for i in range(12)], "deleted": ["gone"],
+                "modified": [{"path": "index.html", "old_size": 1, "new_size": 2}],
+                "permissions": []}
+        s = hashwatch.summarize(Path("/site"), diff)
+        self.assertIn("14 change(s)", s)
+        self.assertIn("(+2 more)", s)
+        self.assertIn("modified: index.html", s)
+        self.assertIn("deleted: gone", s)
+
+    def test_syslog_on_windows_uses_eventcreate_without_shell(self):
+        run("init", str(self.root), "-b", self.base)
+        (self.root / "shell.php").write_text("x")
+        ok = subprocess.CompletedProcess([], 0, "SUCCESS", "")
+        with mock.patch.object(hashwatch.sys, "platform", "win32"), \
+                mock.patch.object(hashwatch.subprocess, "run", return_value=ok) as m:
+            code, _, err = run("check", str(self.root), "-b", self.base, "--syslog")
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "")
+        cmd = m.call_args.args[0]
+        self.assertIsInstance(cmd, list)
+        self.assertEqual(cmd[0], "eventcreate")
+        self.assertIn("shell.php", cmd[cmd.index("/D") + 1])
+        self.assertFalse(m.call_args.kwargs.get("shell"))
+
+    def test_syslog_failure_is_a_warning_not_a_crash(self):
+        run("init", str(self.root), "-b", self.base)
+        (self.root / "shell.php").write_text("x")
+        denied = subprocess.CompletedProcess([], 1, "", "ERROR: Access is denied.")
+        with mock.patch.object(hashwatch.sys, "platform", "win32"), \
+                mock.patch.object(hashwatch.subprocess, "run", return_value=denied):
+            code, _, err = run("check", str(self.root), "-b", self.base, "--syslog")
+        self.assertEqual(code, 1)
+        self.assertIn("system log failed", err)
+
+    def test_syslog_not_called_when_clean(self):
+        run("init", str(self.root), "-b", self.base)
+        with mock.patch.object(hashwatch, "send_system_log") as m:
+            run("check", str(self.root), "-b", self.base, "--syslog")
+        m.assert_not_called()
 
     def test_watch_rejects_non_http_webhook(self):
         run("init", str(self.root), "-b", self.base)
