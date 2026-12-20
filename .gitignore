@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+hashwatch-baseline.json
+*.baseline.json
