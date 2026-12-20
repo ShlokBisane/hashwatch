@@ -7,7 +7,10 @@ against it later to see which files were added, changed or deleted.
 Uses only the Python standard library.
 
     python hashwatch.py init  <folder> [-b baseline.json] [-x PATTERN ...]
-    python hashwatch.py check <folder> [-b baseline.json] [--json]
+    python hashwatch.py check <folder> [-b baseline.json] [--json] [--log FILE]
+    python hashwatch.py accept <folder> [-b baseline.json]
+    python hashwatch.py watch <folder> [-b baseline.json] [-i SECONDS]
+                              [--webhook URL] [--log FILE]
 
 Exit codes for `check`: 0 = no changes, 1 = changes found, 2 = error.
 """
@@ -22,6 +25,8 @@ import json
 import os
 import sys
 import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 VERSION = 1
@@ -151,6 +156,100 @@ def print_report(diff: dict, color: bool) -> None:
           f"{len(diff['deleted'])} deleted, {len(diff['permissions'])} permission")
 
 
+def log_event(path: str | None, root: Path, diff: dict) -> None:
+    """Append one JSON line per detected change set (easy to ship to a SIEM)."""
+    if not path:
+        return
+    rec = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "root": str(root), "changes": diff}
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def send_webhook(url: str, root: Path, diff: dict) -> None:
+    n = sum(len(v) for v in diff.values())
+    body = json.dumps({"text": f"hashwatch: {n} change(s) in {root}", "changes": diff}).encode()
+    req = urllib.request.Request(url, data=body, method="POST",
+                                 headers={"Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(req, timeout=10).close()
+    except (OSError, ValueError) as e:
+        print(f"warning: webhook failed: {e}", file=sys.stderr)
+
+
+def cmd_accept(args) -> int:
+    """Re-baseline after a change you approve. Needs the key if the baseline is signed."""
+    root = Path(args.folder)
+    try:
+        base = read_baseline(Path(args.baseline))
+    except FileNotFoundError:
+        print(f"error: no baseline at {args.baseline}; run `init` first", file=sys.stderr)
+        return 2
+    except (ValueError, json.JSONDecodeError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    if not root.is_dir():
+        print(f"error: {root} is not a folder", file=sys.stderr)
+        return 2
+    excludes = base.get("excludes", DEFAULT_EXCLUDES)
+    files, errors = scan(root, excludes)
+    diff = compare(base["files"], files)
+    for e in errors:
+        print(f"warning: could not read {e}", file=sys.stderr)
+    if not has_changes(diff):
+        print("Nothing to accept: the folder already matches the baseline.")
+        return 0
+    print_report(diff, color=False)
+    write_baseline(Path(args.baseline), root, files, excludes)
+    print(f"\nBaseline updated: {len(files)} file(s) now trusted.")
+    return 0
+
+
+def cmd_watch(args) -> int:
+    """Re-check every N seconds; alert once per new set of changes."""
+    root = Path(args.folder)
+    if args.webhook and urllib.parse.urlparse(args.webhook).scheme not in ("http", "https"):
+        print("error: --webhook must be an http:// or https:// URL", file=sys.stderr)
+        return 2
+    try:
+        base = read_baseline(Path(args.baseline))
+    except FileNotFoundError:
+        print(f"error: no baseline at {args.baseline}; run `init` first", file=sys.stderr)
+        return 2
+    except (ValueError, json.JSONDecodeError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    if not root.is_dir():
+        print(f"error: {root} is not a folder", file=sys.stderr)
+        return 2
+
+    excludes = base.get("excludes", DEFAULT_EXCLUDES)
+    color = sys.stdout.isatty()
+    print(f"Watching {root} every {args.interval}s. Ctrl+C to stop.", flush=True)
+    last_sig, checks = None, 0
+    try:
+        while True:
+            files, _ = scan(root, excludes)
+            diff = compare(base["files"], files)
+            sig = json.dumps(diff, sort_keys=True) if has_changes(diff) else None
+            stamp = time.strftime("%H:%M:%S")
+            if sig and sig != last_sig:
+                print(f"[{stamp}] CHANGES DETECTED", flush=True)
+                print_report(diff, color)
+                log_event(args.log, root, diff)
+                if args.webhook:
+                    send_webhook(args.webhook, root, diff)
+            elif sig is None and last_sig is not None:
+                print(f"[{stamp}] back to baseline", flush=True)
+            last_sig = sig
+            checks += 1
+            if args.count and checks >= args.count:
+                return 0
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        print("\nStopped.")
+        return 0
+
+
 def cmd_init(args) -> int:
     root = Path(args.folder)
     if not root.is_dir():
@@ -182,6 +281,8 @@ def cmd_check(args) -> int:
 
     files, errors = scan(root, base.get("excludes", DEFAULT_EXCLUDES))
     diff = compare(base["files"], files)
+    if has_changes(diff):
+        log_event(args.log, root, diff)
 
     if args.json:
         print(json.dumps({"baseline_created": base.get("created"), "changes": diff,
@@ -213,7 +314,22 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("-b", "--baseline", default=DEFAULT_BASELINE)
     c.add_argument("--json", action="store_true", help="machine-readable output")
     c.add_argument("--no-color", action="store_true")
+    c.add_argument("--log", metavar="FILE", help="append detected changes to a JSON-lines file")
     c.set_defaults(func=cmd_check)
+
+    a = sub.add_parser("accept", help="trust the folder's current state (update the baseline)")
+    a.add_argument("folder")
+    a.add_argument("-b", "--baseline", default=DEFAULT_BASELINE)
+    a.set_defaults(func=cmd_accept)
+
+    w = sub.add_parser("watch", help="re-check on an interval and alert on changes")
+    w.add_argument("folder")
+    w.add_argument("-b", "--baseline", default=DEFAULT_BASELINE)
+    w.add_argument("-i", "--interval", type=float, default=30, metavar="SECONDS")
+    w.add_argument("--webhook", metavar="URL", help="POST a JSON alert to this http(s) URL")
+    w.add_argument("--log", metavar="FILE", help="append detected changes to a JSON-lines file")
+    w.add_argument("--count", type=int, default=0, help=argparse.SUPPRESS)  # for tests
+    w.set_defaults(func=cmd_watch)
     return p
 
 
