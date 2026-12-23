@@ -4,6 +4,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -208,6 +209,134 @@ class HashwatchTests(unittest.TestCase):
                            "--webhook", "file:///etc/passwd", "--count", "1")
         self.assertEqual(code, 2)
         self.assertIn("http", err)
+
+    # ---- regression tests: signature bypasses, blind spots, crashes
+
+    def edit_baseline(self, fn):
+        data = json.loads(Path(self.base).read_text())
+        fn(data)
+        Path(self.base).write_text(json.dumps(data))
+
+    def test_removing_signature_is_rejected(self):
+        os.environ["HASHWATCH_KEY"] = "s3cret"
+        run("init", str(self.root), "-b", self.base)
+        for strip in (lambda d: d.update(hmac=None), lambda d: d.pop("hmac")):
+            self.edit_baseline(strip)
+            for cmd in (["check"], ["accept"], ["watch", "--count", "1"]):
+                code, _, err = run(*cmd, str(self.root), "-b", self.base)
+                self.assertEqual(code, 2, cmd)
+                self.assertIn("not signed", err)
+
+    def test_every_baseline_field_is_signed(self):
+        os.environ["HASHWATCH_KEY"] = "s3cret"
+        for field, value in (("excludes", ["shell.php"]), ("root", "/x"), ("created", "x")):
+            run("init", str(self.root), "-b", self.base)
+            self.edit_baseline(lambda d: d.update({field: value}))
+            code, _, err = run("check", str(self.root), "-b", self.base)
+            self.assertEqual(code, 2, field)
+            self.assertIn("HMAC does not match", err)
+
+    def test_nothing_is_ignored_by_default(self):
+        run("init", str(self.root), "-b", self.base)
+        (self.root / "evil.pyc").write_text("x")
+        (self.root / "sub" / hashwatch.DEFAULT_BASELINE).write_text("x")
+        (self.root / ".git" / "hooks").mkdir(parents=True)
+        (self.root / ".git" / "hooks" / "post-commit").write_text("x")
+        _, out, _ = run("check", str(self.root), "-b", self.base, "--json")
+        self.assertEqual(json.loads(out)["changes"]["added"],
+                         [".git/hooks/post-commit", "evil.pyc", "sub/hashwatch-baseline.json"])
+
+    def test_own_baseline_and_log_inside_folder_are_not_reported(self):
+        base, log = str(self.root / "mine.json"), str(self.root / "events.jsonl")
+        run("init", str(self.root), "-b", base)
+        self.assertEqual(run("check", str(self.root), "-b", base)[0], 0)
+        run("init", str(self.root), "-b", base)  # the baseline file exists this time
+        (self.root / "new.txt").write_text("x")
+        for _ in range(2):
+            _, out, _ = run("check", str(self.root), "-b", base, "--log", log, "--json")
+            self.assertEqual(json.loads(out)["changes"]["added"], ["new.txt"])
+
+    def test_new_directory_link_is_reported(self):
+        run("init", str(self.root), "-b", self.base)
+        target, link = Path(self.tmp.name) / "outside", self.root / "link"
+        target.mkdir()
+        (target / "secret.txt").write_text("x")
+        if os.name == "nt":  # junctions need no special rights
+            import _winapi
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            link.symlink_to(target, target_is_directory=True)
+        _, out, _ = run("check", str(self.root), "-b", self.base, "--json")
+        self.assertEqual(json.loads(out)["changes"]["added"], ["link"])
+
+    def test_file_symlink_added_and_retargeted(self):
+        link = self.root / "link.txt"
+        try:
+            link.symlink_to(self.root / "index.html")
+        except OSError:
+            self.skipTest("creating symlinks is not permitted here")
+        run("init", str(self.root), "-b", self.base)
+        link.unlink()
+        link.symlink_to(self.root / "debug.log")
+        _, out, _ = run("check", str(self.root), "-b", self.base, "--json")
+        self.assertEqual([m["path"] for m in json.loads(out)["changes"]["modified"]], ["link.txt"])
+
+    def test_unreadable_file_is_not_called_deleted_or_clean(self):
+        run("init", str(self.root), "-b", self.base)
+        before = Path(self.base).read_text()
+        real = hashwatch.sha256_file
+
+        def deny(path):
+            if Path(path).name == "index.html":
+                raise PermissionError(13, "Permission denied")
+            return real(path)
+
+        with mock.patch.object(hashwatch, "sha256_file", deny):
+            code, out, _ = run("check", str(self.root), "-b", self.base, "--json")
+            accepted = run("accept", str(self.root), "-b", self.base)[0]
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(out)["changes"]["deleted"], [])
+        self.assertEqual(len(json.loads(out)["unreadable"]), 1)
+        self.assertEqual(accepted, 2)
+        self.assertEqual(Path(self.base).read_text(), before)
+
+    def test_unprintable_filename_does_not_crash_piped_output(self):
+        run("init", str(self.root), "-b", self.base)
+        (self.root / "\u65e5\u672c.txt").write_text("x")
+        r = subprocess.run([sys.executable, hashwatch.__file__, "check", str(self.root),
+                            "-b", self.base], capture_output=True,
+                           env={**os.environ, "PYTHONIOENCODING": "cp1252"})
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn(b"Traceback", r.stderr)
+        self.assertIn(b"1 added", r.stdout)
+
+    def test_log_failure_is_a_warning(self):
+        run("init", str(self.root), "-b", self.base)
+        (self.root / "new.txt").write_text("x")
+        code, out, err = run("check", str(self.root), "-b", self.base,
+                             "--log", str(Path(self.tmp.name) / "no" / "log.jsonl"))
+        self.assertEqual(code, 1)
+        self.assertIn("new.txt", out)
+        self.assertIn("could not write log", err)
+
+    def test_failures_exit_2_not_1(self):
+        bad = str(Path(self.tmp.name) / "no" / "base.json")
+        self.assertEqual(run("init", str(self.root), "-b", bad)[0], 2)
+        for junk in ("[]", "not json", '{"version": 1, "files": {}}'):
+            Path(self.base).write_text(junk)
+            self.assertEqual(run("check", str(self.root), "-b", self.base)[0], 2, junk)
+
+    def test_webhook_payload_matches_the_service(self):
+        diff = {"added": ["@everyone.php"] + ["x" * 300] * 9, "deleted": [],
+                "modified": [], "permissions": []}
+        discord = hashwatch.webhook_payload("https://discord.com/api/webhooks/1/a", self.root, diff)
+        self.assertIn("@everyone.php", discord["content"])
+        self.assertLessEqual(len(discord["content"]), 2000)
+        self.assertEqual(discord["allowed_mentions"], {"parse": []})
+        slack = hashwatch.webhook_payload("https://hooks.slack.com/services/x", self.root, diff)
+        self.assertEqual(list(slack), ["text"])
+        other = hashwatch.webhook_payload("https://notdiscord.com/hook", self.root, diff)
+        self.assertEqual(other["changes"], diff)
 
 
 if __name__ == "__main__":

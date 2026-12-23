@@ -37,13 +37,13 @@ Checking C:\path\to\website against baseline from 2026-12-20T11:23:40+0530
 | Option | Command | What it does |
 |---|---|---|
 | `-b FILE` | all | Baseline file path (default `hashwatch-baseline.json`) |
-| `-x PATTERN` | `init` | Skip files matching a glob, e.g. `-x "*.log"` (repeatable; saved into the baseline) |
+| `-x PATTERN` | `init` | Skip files matching a glob, e.g. `-x "*.log"` (repeatable; saved into the baseline). Nothing is skipped by default |
 | `--json` | `check` | Machine-readable output for scripts and SIEM ingestion |
 | `--no-color` | `check` | Plain output |
 | `--log FILE` | `check`, `watch` | Append each detected change set as one JSON line (only when something changed) |
-| `--syslog` | `check`, `watch` | Also write a warning to the **Windows Event Log** (Application, source `hashwatch`, ID 100) or the **Unix syslog** |
+| `--syslog` | `check`, `watch` | Also write a warning to the **Windows Event Log** (Application, source `hashwatch`, ID 100) or the **Unix syslog**. Needs administrator on Windows |
 | `-i SECONDS` | `watch` | Check interval (default 30) |
-| `--webhook URL` | `watch` | POST a JSON alert to an `http(s)` URL (works with Slack/Discord-style incoming webhooks) |
+| `--webhook URL` | `watch` | POST a JSON alert to an `http(s)` URL (uses the Slack or Discord format for their webhook URLs) |
 
 ## Watch mode
 
@@ -56,13 +56,15 @@ It alerts **once** per new set of changes, not on every loop. It prints `back to
 The webhook body looks like:
 
 ```json
-{"text": "hashwatch: 1 change(s) in C:\\path\\to\\website",
+{"text": "hashwatch: 1 change(s) in C:\\path\\to\\website. added: shell.php",
  "changes": {"added": ["shell.php"], "deleted": [], "modified": [], "permissions": []}}
 ```
 
+For `hooks.slack.com` URLs it sends only `text`. For `discord.com` URLs it sends `content` with mentions turned off, so a file named `@everyone` can't ping a server. The tests check these formats, but they haven't been tried against the live services.
+
 ## System log (`--syslog`)
 
-On Windows this runs the built-in `eventcreate` tool, and Windows must register the `hashwatch` source the first time. **Run one `--syslog` check from an Administrator PowerShell once**; after that, normal runs can write to it. Without that, hashwatch prints `warning: system log failed: ... Access is denied` and carries on, so a logging problem never hides the check result. On Linux and macOS it uses the standard `syslog` module. You'll find the entries in Event Viewer → Windows Logs → Application, or in `/var/log/syslog` and `journalctl -t hashwatch`.
+On Windows this runs the built-in `eventcreate` tool, which is for administrators, so **run hashwatch from an Administrator PowerShell** when you use `--syslog`. Without that, it prints `warning: system log failed: ... Access is denied` and carries on, so a logging problem never hides the check result. On Linux and macOS it uses the standard `syslog` module. You'll find the entries in Event Viewer → Windows Logs → Application, or in your system's syslog.
 
 The entry lists up to 10 paths per kind of change, for example: `hashwatch: 2 change(s) in C:\site. added: shell.php; modified: index.html`.
 
@@ -76,24 +78,31 @@ python hashwatch.py accept C:\path\to\website
 
 It prints what it is trusting, then rewrites the baseline. If the baseline is signed, set `HASHWATCH_KEY` first; `accept` refuses to run on a baseline it can't verify, so an attacker can't use it to launder their changes.
 
-**Exit codes** (`check`): `0` no changes · `1` changes found · `2` error. This makes it easy to use in a scheduled task or CI job.
+**Exit codes** (`check`): `0` no changes · `1` changes found · `2` error, or some files could not be read. This makes it easy to use in a scheduled task or CI job.
 
-## Tamper-proof baselines (HMAC)
+## Signed baselines (HMAC)
 
-An attacker who can change your files may also edit the baseline to hide the change. To stop that, set a secret key before running `init`:
+An attacker who can change your files may also edit the baseline to hide the change. To detect that, set a secret key before running `init`:
 
 ```powershell
 $env:HASHWATCH_KEY = "a-long-random-secret"
 python hashwatch.py init C:\path\to\website
 ```
 
-The baseline is then sealed with an HMAC-SHA256. If anyone edits it, `check` refuses to trust it and exits with code `2`. Keep the key somewhere other than the monitored machine.
+The whole baseline, including the exclude list, is then sealed with an HMAC-SHA256. With the key set, `check`, `watch` and `accept` refuse a baseline that was edited **or whose signature was removed**, and exit with code `2`. Always set the key when you check.
+
+**What this doesn't protect against:**
+- An attacker who can read the key can sign a forged baseline. Keep the key, and ideally the baseline, off the monitored machine.
+- An attacker who can replace `hashwatch.py` or Python itself can make it report anything.
+- An older baseline signed with the same key still verifies, so an attacker with a copy could put it back. The `created` time in the report helps you spot that.
 
 ## How it works
 
-1. **Walk** the folder (no symlinks followed) and hash every file in 1 MiB chunks, so large files use little memory.
-2. **Store** path → `{sha256, size, mode}` as JSON. You can seal it with an HMAC if you want.
-3. **Compare** a fresh scan with the stored table using set differences: new paths are *added*, missing paths are *deleted*, and paths whose hash differs are *modified*.
+1. **Walk** the folder and hash every file in 1 MiB chunks, so large files use little memory. Links are recorded with their target, but never followed. (On Windows, spotting directory junctions needs Python 3.12 or newer.)
+2. **Store** path → `{type, sha256, size, mode}` as JSON. You can seal it with an HMAC if you want.
+3. **Compare** a fresh scan with the stored table using set differences: new paths are *added*, missing paths are *deleted*, and paths whose hash or link target differs are *modified*. Files that can't be read are listed as unreadable, not as deleted.
+
+hashwatch leaves out its own baseline and `--log` file by exact location. Keep the log outside the watched folder if you can: a run without `--log` treats it as an ordinary file. For a git repository, add `-x ".git/*"` if you don't want to see git's own files, but note that this also hides changes to git hooks.
 
 ## Tests
 
@@ -101,7 +110,7 @@ The baseline is then sealed with an HMAC-SHA256. If anyone edits it, `check` ref
 python -m unittest -v test_hashwatch
 ```
 
-The 17 tests cover clean and changed checks, exclude patterns, forged and unsigned-key baselines, `accept` (including signed baselines), the JSON-lines log, `watch` with a real local webhook receiver, and `--syslog`. The `--syslog` tests mock the system call, so the tests never write to your real Event Log.
+The tests cover normal use of every command, attempts to forge or strip the signature, blind spots (links, unreadable files, look-alike names), crash cases, and `watch` with a real local webhook receiver. The `--syslog` tests mock the system call, so they never write to your real Event Log.
 
 ## Ideas to extend it
 
