@@ -4,9 +4,36 @@
 
 This is the core idea behind host-based intrusion detection tools such as Tripwire, AIDE and OSSEC's syscheck. A typical use is spotting a defaced web page or a dropped web shell on a server.
 
-Pure Python 3.9+, standard library only. One file, no installs.
+It comes as a **desktop app for Windows and Linux** and as a command-line tool. Both use the same code, written with only Python's standard library.
 
-## Quick start
+## Desktop app
+
+![The hashwatch window listing an added, a modified and a deleted file](docs/app.png)
+
+1. Choose a folder and click **Save baseline** while you know the files are good.
+2. Click **Check now** at any time, or **Start watching** to check every few seconds. It beeps when something new changes.
+3. If the changes are yours, click **Accept changes**. It trusts exactly the list you were shown; anything that changed after that is reported next time.
+
+Baselines are kept away from the watched folder, in `%LOCALAPPDATA%\hashwatch` on Windows and `~/.local/share/hashwatch` on Linux. The signing key is never saved, so you type it each time. The app and the command line keep separate baselines.
+
+**Run it from source** (Python 3.9+; on Debian or Ubuntu, install `python3-tk` first):
+
+```
+python hashwatch_app.py
+```
+
+**Build a single-file app** that doesn't need Python. Each system has to build its own version:
+
+```
+python -m pip install pyinstaller
+python -m PyInstaller --onefile --windowed --name hashwatch --icon icon.ico --add-data "icon.png;." hashwatch_app.py
+```
+
+On Linux, write `icon.png:.` instead of `icon.png;.`. The result is in `dist/`. GitHub Actions also tests and builds both versions on every push, and pushing a tag such as `v1.0.0` publishes them as a release.
+
+The app isn't code-signed, so Windows SmartScreen may warn about an unknown publisher the first time you open a downloaded copy.
+
+## Command line: quick start
 
 ```powershell
 python hashwatch.py init  C:\path\to\website
@@ -107,10 +134,10 @@ hashwatch leaves out its own baseline and `--log` file by exact location. Keep t
 ## Tests
 
 ```powershell
-python -m unittest -v test_hashwatch
+python -m unittest -v
 ```
 
-The tests cover normal use of every command, attempts to forge or strip the signature, blind spots (links, unreadable files, look-alike names), crash cases, and `watch` with a real local webhook receiver. The `--syslog` tests mock the system call, so they never write to your real Event Log.
+The tests cover normal use of every command, attempts to forge or strip the signature, blind spots (links, unreadable files, look-alike names), crash cases, and `watch` with a real local webhook receiver. The `--syslog` tests mock the system call, so they never write to your real Event Log. The app tests click through the real window, and are skipped if there is no display.
 
 ## Ideas to extend it
 

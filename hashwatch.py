@@ -132,7 +132,8 @@ def get_key() -> bytes | None:
     return k.encode() if k else None
 
 
-def write_baseline(path: Path, root: Path, files: dict, excludes: list[str]) -> None:
+def write_baseline(path: Path, root: Path, files: dict, excludes: list[str],
+                   key: bytes | None) -> None:
     data = {
         "version": VERSION,
         "root": str(root.resolve()),
@@ -140,19 +141,18 @@ def write_baseline(path: Path, root: Path, files: dict, excludes: list[str]) -> 
         "excludes": excludes,
         "files": files,
     }
-    key = get_key()
     data["hmac"] = _seal(data, key) if key else None
     path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
 
 
-def read_baseline(path: Path) -> dict:
+def read_baseline(path: Path, key: bytes | None) -> dict:
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
         raise ValueError("not a hashwatch baseline")
     if data.get("version") != VERSION:
         raise ValueError("baseline was made by a different hashwatch version; "
                          "check the folder is clean, then run `init` again")
-    key, seal = get_key(), data.get("hmac")
+    seal = data.get("hmac")
     if key and not seal:
         # Never skip this: deleting the signature would otherwise defeat it.
         raise ValueError("HASHWATCH_KEY is set but the baseline is not signed: the "
@@ -322,7 +322,7 @@ def load(args) -> tuple[Path, dict]:
     if not root.is_dir():
         raise ValueError(f"{root} is not a folder")
     try:
-        return root, read_baseline(Path(args.baseline))
+        return root, read_baseline(Path(args.baseline), get_key())
     except FileNotFoundError:
         raise ValueError(f"no baseline at {args.baseline}; run `init` first") from None
 
@@ -333,7 +333,7 @@ def cmd_init(args) -> int:
         return fail(f"{root} is not a folder")
     excludes = args.exclude or []
     files, errors = scan(root, excludes, own_files(root, args.baseline))
-    write_baseline(Path(args.baseline), root, files, excludes)
+    write_baseline(Path(args.baseline), root, files, excludes, get_key())
     warn_unreadable(errors)
     signed = " (HMAC-signed)" if get_key() else ""
     print(f"Baseline saved to {args.baseline}{signed}: {len(files)} file(s) recorded.")
@@ -375,7 +375,7 @@ def cmd_accept(args) -> int:
         print("Nothing to accept: the folder already matches the baseline.")
         return 0
     print_report(diff, color=False)
-    write_baseline(Path(args.baseline), root, files, base["excludes"])
+    write_baseline(Path(args.baseline), root, files, base["excludes"], get_key())
     print(f"\nBaseline updated: {len(files)} file(s) now trusted.")
     return 0
 
