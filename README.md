@@ -6,6 +6,15 @@ This is the core idea behind host-based intrusion detection tools such as Tripwi
 
 It comes as a **desktop app for Windows and Linux** and as a command-line tool. Both use the same code, written with only Python's standard library.
 
+## Download
+
+| System | Download | How to start it |
+|---|---|---|
+| **Windows** 10/11 (64-bit) | [**hashwatch-windows.zip**](https://github.com/ShlokBisane/hashwatch/raw/main/downloads/hashwatch-windows.zip) | Unzip it, then double-click `hashwatch.exe` |
+| **Linux** (64-bit Intel/AMD) | [**hashwatch-linux.zip**](https://github.com/ShlokBisane/hashwatch/raw/main/downloads/hashwatch-linux.zip) | Unzip it, then run `./hashwatch` in that folder |
+
+You don't need to install Python or anything else. The app isn't code-signed, so Windows may say "unknown publisher" the first time: choose **More info → Run anyway** if you trust this download. If Linux says "permission denied", run `chmod +x hashwatch` once.
+
 ## Desktop app
 
 ![The hashwatch window listing an added, a modified and a deleted file](docs/app.png)
@@ -29,9 +38,7 @@ python -m pip install pyinstaller
 python -m PyInstaller --onefile --windowed --name hashwatch --icon icon.ico --add-data "icon.png;." hashwatch_app.py
 ```
 
-On Linux, write `icon.png:.` instead of `icon.png;.`. The result is in `dist/`. GitHub Actions also tests and builds both versions on every push, and pushing a tag such as `v1.0.0` publishes them as a release.
-
-The app isn't code-signed, so Windows SmartScreen may warn about an unknown publisher the first time you open a downloaded copy.
+On Linux, write `icon.png:.` instead of `icon.png;.`. The result is in `dist/`.
 
 ## Command line: quick start
 
@@ -87,7 +94,7 @@ The webhook body looks like:
  "changes": {"added": ["shell.php"], "deleted": [], "modified": [], "permissions": []}}
 ```
 
-For `hooks.slack.com` URLs it sends only `text`. For `discord.com` URLs it sends `content` with mentions turned off, so a file named `@everyone` can't ping a server. The tests check these formats, but they haven't been tried against the live services.
+For `hooks.slack.com` URLs it sends only `text`. For `discord.com` URLs it sends `content` with mentions turned off, so a file named `@everyone` can't ping a server. These formats haven't been tried against the live services.
 
 ## System log (`--syslog`)
 
@@ -130,14 +137,6 @@ The whole baseline, including the exclude list, is then sealed with an HMAC-SHA2
 3. **Compare** a fresh scan with the stored table using set differences: new paths are *added*, missing paths are *deleted*, and paths whose hash or link target differs are *modified*. Files that can't be read are listed as unreadable, not as deleted.
 
 hashwatch leaves out its own baseline and `--log` file by exact location. Keep the log outside the watched folder if you can: a run without `--log` treats it as an ordinary file. For a git repository, add `-x ".git/*"` if you don't want to see git's own files, but note that this also hides changes to git hooks.
-
-## Tests
-
-```powershell
-python -m unittest -v
-```
-
-The tests cover normal use of every command, attempts to forge or strip the signature, blind spots (links, unreadable files, look-alike names), crash cases, and `watch` with a real local webhook receiver. The `--syslog` tests mock the system call, so they never write to your real Event Log. The app tests click through the real window, and are skipped if there is no display.
 
 ## Ideas to extend it
 
