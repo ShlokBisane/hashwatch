@@ -17,11 +17,15 @@ You don't need to install Python or anything else. The app isn't code-signed, so
 
 ## Desktop app
 
-![The hashwatch window listing an added, a modified and a deleted file](docs/app.png)
+| Light mode | Dark mode |
+|---|---|
+| ![The hashwatch window in light mode, listing an added, a modified and a deleted file](docs/app.png) | ![The same window in dark mode](docs/app-dark.png) |
 
 1. Choose a folder and click **Save baseline** while you know the files are good.
 2. Click **Check now** at any time, or **Start watching** to check every few seconds. It beeps when something new changes.
 3. If the changes are yours, click **Accept changes**. It trusts exactly the list you were shown; anything that changed after that is reported next time.
+
+The app starts in light or dark mode to match your computer (on Linux, if your desktop uses the GNOME setting). The button in the bottom corner switches between them, and your choice is remembered.
 
 Baselines are kept away from the watched folder, in `%LOCALAPPDATA%\hashwatch` on Windows and `~/.local/share/hashwatch` on Linux. The signing key is never saved, so you type it each time. The app and the command line keep separate baselines.
 

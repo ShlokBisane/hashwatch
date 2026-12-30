@@ -8,8 +8,10 @@ The second half is the window. All hashing and signing is done by hashwatch.py.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import queue
+import subprocess
 import sys
 import tempfile
 import threading
@@ -120,12 +122,57 @@ def friendly(error: Exception) -> str:
 
 # ---------------------------------------------------------------------- window
 
-BANNERS = {  # background, text
-    "idle": ("#e8edf3", "#24313f"), "ok": ("#d9f2e0", "#14532d"),
-    "changed": ("#fde2e1", "#8a1c17"), "warn": ("#fdf0cf", "#6b4a00"),
+THEMES = {
+    "light": {
+        "bg": "#f0f0f0", "field": "#ffffff", "button": "#fbfbfb", "hover": "#e5eef7",
+        "text": "#1b1f24", "muted": "#8b9198", "border": "#c4c9cf", "select": "#cfe3f7",
+        "banner": {"idle": ("#e8edf3", "#24313f"), "ok": ("#d9f2e0", "#14532d"),
+                   "changed": ("#fde2e1", "#8a1c17"), "warn": ("#fdf0cf", "#6b4a00")},
+        "rows": {"Added": "#166534", "Modified": "#8a5300", "Deleted": "#b3261e",
+                 "Permissions": "#1d5b8f", "Unreadable": "#5f6368"},
+    },
+    "dark": {
+        "bg": "#1b1f24", "field": "#242a31", "button": "#303841", "hover": "#3c4651",
+        "text": "#e6e9ed", "muted": "#79838e", "border": "#46505b", "select": "#34506b",
+        "banner": {"idle": ("#2a323b", "#dbe3ea"), "ok": ("#173a26", "#9be3b1"),
+                   "changed": ("#4a1f1f", "#ffb4ab"), "warn": ("#453608", "#f7d774")},
+        "rows": {"Added": "#6fd08c", "Modified": "#f0b35a", "Deleted": "#ff8a80",
+                 "Permissions": "#7cb8f0", "Unreadable": "#a7b0ba"},
+    },
 }
-ROW_COLORS = {"Added": "#166534", "Modified": "#8a5300", "Deleted": "#b3261e",
-              "Permissions": "#1d5b8f", "Unreadable": "#5f6368"}
+
+
+def system_theme() -> str:
+    """The computer's own light/dark setting; light when it can't be read."""
+    try:
+        if sys.platform == "win32":
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows"
+                                r"\CurrentVersion\Themes\Personalize") as k:
+                return "light" if winreg.QueryValueEx(k, "AppsUseLightTheme")[0] else "dark"
+        out = subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+                             capture_output=True, text=True, timeout=2).stdout
+        return "dark" if "dark" in out else "light"
+    except (OSError, subprocess.SubprocessError):
+        return "light"
+
+
+def load_theme(data_dir: Path) -> str:
+    try:
+        theme = json.loads((data_dir / "settings.json").read_text(encoding="utf-8"))["theme"]
+        if theme in ("light", "dark"):
+            return theme
+    except (OSError, ValueError, KeyError, TypeError):
+        pass  # nothing saved yet, or the file is damaged
+    return system_theme()
+
+
+def save_theme(data_dir: Path, theme: str) -> None:
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        (data_dir / "settings.json").write_text(json.dumps({"theme": theme}), encoding="utf-8")
+    except OSError:
+        pass  # the choice just won't be remembered
 
 
 def resource(name: str) -> str:
@@ -143,6 +190,7 @@ class App:
         self.result: Result | None = None
         self.last_alert = None
         self.timer = None
+        self.theme = "light"
 
         self.folder = tk.StringVar()
         self.key = tk.StringVar()
@@ -150,22 +198,26 @@ class App:
         self.interval = tk.StringVar(value="30")
 
         root.title("hashwatch")
-        root.minsize(680, 460)
         try:
             self.icon = tk.PhotoImage(file=resource("icon.png"))
             root.iconphoto(True, self.icon)
         except tk.TclError:
             pass
-        style = ttk.Style(root)
-        if sys.platform != "win32":
-            style.theme_use("clam")
+        self.style = ttk.Style(root)
+        self.light_base = "vista" if "vista" in self.style.theme_names() else "clam"
         base_font = font.nametofont("TkDefaultFont")
+        self.row_height = base_font.metrics("linespace") + 8
         self.bold = base_font.copy()
         self.bold.configure(weight="bold", size=base_font.cget("size") + 2)
-        style.configure("Treeview", rowheight=base_font.metrics("linespace") + 8)
+        self.banner_kind = "idle"
         self._build()
         self.folder.trace_add("write", lambda *_: self._folder_changed())
         self._folder_changed()
+        self.apply_theme(load_theme(data_dir))
+        root.update_idletasks()  # a fixed size, so long messages can't stretch the window
+        width, height = root.winfo_reqwidth(), root.winfo_reqheight()
+        root.geometry(f"{width}x{height}")
+        root.minsize(width, min(height, 460))
         root.protocol("WM_DELETE_WINDOW", self.close)
         self._poll()
 
@@ -222,20 +274,81 @@ class App:
                                        ("info", "Details", 210, False)):
             self.tree.heading(col, text=text, anchor="w")
             self.tree.column(col, width=width, stretch=grow, anchor="w")
-        for kind, color in ROW_COLORS.items():
-            self.tree.tag_configure(kind, foreground=color)
         scroll = ttk.Scrollbar(table, command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.grid(row=0, column=0, sticky="nsew")
         scroll.grid(row=0, column=1, sticky="ns")
 
         self.status = ttk.Label(main, text="")
-        self.status.grid(row=6, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        self.status.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        self.status.bind("<Configure>",
+                         lambda e: self.status.configure(wraplength=max(e.width - 8, 100)))
+        self.theme_btn = ttk.Button(main, command=self.toggle_theme)
+        self.theme_btn.grid(row=6, column=2, sticky="e", pady=(8, 0))
+
+    # -- light and dark mode
+
+    def toggle_theme(self) -> None:
+        self.apply_theme("light" if self.theme == "dark" else "dark")
+        save_theme(self.data_dir, self.theme)
+
+    def apply_theme(self, name: str) -> None:
+        self.theme, c, style = name, THEMES[name], self.style
+        # Windows draws its native theme itself and ignores our colors, so dark
+        # mode uses the "clam" theme, which can be recolored.
+        base = self.light_base if name == "light" else "clam"
+        style.theme_use(base)
+        if base == "clam":
+            style.configure(".", background=c["bg"], foreground=c["text"], bordercolor=c["border"],
+                            lightcolor=c["bg"], darkcolor=c["bg"], troughcolor=c["bg"],
+                            fieldbackground=c["field"], insertcolor=c["text"],
+                            arrowcolor=c["text"], focuscolor=c["muted"],
+                            selectbackground=c["select"], selectforeground=c["text"])
+            style.map(".", foreground=[("disabled", c["muted"])])
+            style.configure("TButton", background=c["button"], lightcolor=c["button"],
+                            darkcolor=c["button"], padding=(8, 4))
+            style.map("TButton", background=[("disabled", c["bg"]), ("active", c["hover"])],
+                      lightcolor=[("disabled", c["bg"])], darkcolor=[("disabled", c["bg"])])
+            for widget in ("TEntry", "TSpinbox"):
+                style.configure(widget, padding=3, lightcolor=c["field"], background=c["button"])
+                style.map(widget, fieldbackground=[("disabled", c["bg"])],
+                          bordercolor=[("focus", c["muted"])], lightcolor=[("focus", c["field"])])
+            style.configure("Treeview", background=c["field"], lightcolor=c["border"])
+            style.map("Treeview", background=[("selected", c["select"])])
+            style.configure("Treeview.Heading", background=c["button"], lightcolor=c["button"],
+                            darkcolor=c["button"], padding=3)
+            style.map("Treeview.Heading", background=[("active", c["hover"])])
+            style.configure("TScrollbar", background=c["button"], gripcount=0)
+            style.map("TScrollbar", background=[("disabled", c["bg"]), ("active", c["hover"])],
+                      arrowcolor=[("disabled", c["muted"])])
+        style.configure("Treeview", rowheight=self.row_height)
+        self.root.configure(background=style.lookup("TFrame", "background") or c["bg"])
+        for kind, color in c["rows"].items():
+            self.tree.tag_configure(kind, foreground=color)
+        self.show(self.banner_kind, self.banner.cget("text"))
+        self.theme_btn.configure(text="Light mode" if name == "dark" else "Dark mode")
+        self._color_title_bar(name == "dark")
+
+    def _color_title_bar(self, dark: bool) -> None:
+        if sys.platform != "win32":
+            return  # on Linux the desktop draws the title bar
+        import ctypes
+        try:
+            self.root.update_idletasks()
+            user32 = ctypes.windll.user32
+            user32.GetParent.restype = ctypes.c_void_p
+            window = ctypes.c_void_p(user32.GetParent(ctypes.c_void_p(self.root.winfo_id())))
+            value = ctypes.c_int(dark)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(  # 20: use the dark title bar
+                window, 20, ctypes.byref(value), ctypes.sizeof(value))
+        except (AttributeError, OSError):
+            pass
 
     # -- small helpers
 
     def show(self, kind: str, text: str) -> None:
-        bg, fg = BANNERS[kind]
+        self.banner_kind = kind
+        bg, fg = THEMES[self.theme]["banner"][kind]
         self.banner.configure(text=text, background=bg, foreground=fg)
 
     def path(self) -> Path:
@@ -455,6 +568,9 @@ def self_test() -> int:
             root.update()
             time.sleep(0.02)
         ok = app.result is not None and app.result.diff["added"] == ["b.txt"]
+        for _ in range(2):  # both looks must work in the packaged app
+            app.toggle_theme()
+            root.update()
         app.close()
     return 0 if ok else 1
 
